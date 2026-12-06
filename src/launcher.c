@@ -200,7 +200,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int show)
     char val[512];
     wchar_t cmd[1024];
     wchar_t cwd[MAX_PATH];
-    int monitor = 1, scale = 0, borderless = 0, windowed = 1, logOn = 1;
+    int monitor = 1, scale = 0, borderless = 0, windowed = 1, logOn = 1, ss = 1;
     DWORD gamePid = 0;
     int i;
     (void)hInst; (void)hPrev; (void)show; (void)cmdLine;
@@ -224,6 +224,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int show)
     if (IniGet(iniA, "display", "scale", val, sizeof(val))) scale = atoi(val);
     if (IniGet(iniA, "display", "borderless", val, sizeof(val))) borderless = atoi(val);
     if (IniGet(iniA, "debug", "log", val, sizeof(val))) logOn = atoi(val);
+    if (IniGet(iniA, "render", "ss", val, sizeof(val))) ss = atoi(val);
 
     wcscpy(cwd, g_dir);
     if (IniGet(iniA, "game", "path", val, sizeof(val)) && val[0]) {
@@ -266,6 +267,20 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int show)
                     L"Sakura3 Launcher", MB_ICONERROR);
         return 1;
     }
+    {   /* a missing hdpack dir makes the hook skip its draw path and the game
+           stalls on its first 2D scene; make sure the folder always exists */
+        wchar_t hd[MAX_PATH];
+        wchar_t gd[MAX_PATH];
+        wcscpy(gd, g_gameExe);
+        {   wchar_t* s = wcsrchr(gd, L'\\');
+            if (s) *s = 0;
+        }
+        wsprintfW(hd, L"%s\\hdpack", gd);
+        if (CreateDirectoryW(hd, NULL) || GetLastError() == ERROR_ALREADY_EXISTS)
+            Logf("hdpack dir ok: %ls", hd);
+        else
+            Logf("hdpack dir create failed: %ls err=%lu", hd, (unsigned long)GetLastError());
+    }
     g_gameSize = FileSize(g_gameExe);
     Logf("game exe size = %lu%08lu", (unsigned long)(g_gameSize >> 32), (unsigned long)(g_gameSize & 0xffffffff));
 
@@ -275,11 +290,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int show)
         wsprintfA(num, "%d", monitor);    SetEnvironmentVariableA("SAKURA3_MONITOR", num);
         wsprintfA(num, "%d", scale);      SetEnvironmentVariableA("SAKURA3_SCALE", num);
         wsprintfA(num, "%d", borderless); SetEnvironmentVariableA("SAKURA3_BORDERLESS", num);
+        wsprintfA(num, "%d", ss);         SetEnvironmentVariableA("SAKURA3_SS", num);
         if (!logOn) SetEnvironmentVariableA("SAKURA3_LOG", NULL);
         SetEnvironmentVariableW(L"SAKURA3_HOOK", g_hookDll);
         SetEnvironmentVariableW(L"SAKURA3_GAMEEXE", g_gameExe);
     }
-    Logf("config: windowed=%d monitor=%d scale=%d borderless=%d", windowed, monitor, scale, borderless);
+    Logf("config: windowed=%d monitor=%d scale=%d borderless=%d ss=%d", windowed, monitor, scale, borderless, ss);
 
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
