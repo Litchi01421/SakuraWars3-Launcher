@@ -1,0 +1,13 @@
+# build / run artifacts
+*.log
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+obj/
+build/
+
+# local scratch
+.probe/
+unpack/
