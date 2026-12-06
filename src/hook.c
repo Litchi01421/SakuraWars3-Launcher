@@ -2,8 +2,20 @@
 #include <io.h>
 #include <intrin.h>
 #include <psapi.h>
+#include <tlhelp32.h>
 #include <d3d8.h>
+#define DIRECTINPUT_VERSION 0x0800
+#include <dinput.h>
 #include "MinHook.h"
+static void SpAttach(HWND h);
+static HANDLE g_mainThread = NULL;
+static int   g_kbPulse = 0;
+static BYTE  g_pulseKey = 0x1C;
+static BOOL  (WINAPI* g_origGetKbState)(PBYTE);
+static SHORT (WINAPI* g_origGetAsyncKeyState)(int);
+static BOOL  WINAPI MyGetKbState(PBYTE);
+static SHORT WINAPI MyGetAsyncKeyState(int);
+static LONG   g_spLeft = 0;
 
 typedef IDirect3D8* (WINAPI *PFN_Create8)(UINT);
 
@@ -64,6 +76,7 @@ static HRESULT (STDMETHODCALLTYPE *g_origSetTexture)(IDirect3DDevice8*, DWORD, I
    The BPV1 atlas stores its tiles compressed; instead of reversing the codec
    we let the engine decompress them and grab the surface right before it is
    bound for drawing. One file per unique texture, raw pixels + a text index. */
+static char  g_texEnFile[MAX_PATH];
 static int   g_texEnabled = 0;
 static int   g_texN = 0;
 static int   g_seenN = 0;
@@ -87,6 +100,7 @@ static int BatchOf(unsigned long ptr)
 }
 static void* g_texSeen[4096];
 static char  g_texDir[MAX_PATH] = {0};
+static char  g_gameDir[MAX_PATH] = {0};
 
 /* a texture whose every pixel equals the first one carries no art */
 static int IsFlat(const void* bits, long pitch, UINT w, UINT h, int bpp)
@@ -120,8 +134,12 @@ static void InitTexDir(void)
     if (!p) return;
     *p = 0;
     _snprintf(g_texDir, MAX_PATH, "%s\\texdump", path);
+    _snprintf(g_gameDir, MAX_PATH, "%s", path);
+    g_gameDir[MAX_PATH - 1] = 0;
     g_texDir[MAX_PATH - 1] = 0;
     CreateDirectoryA(g_texDir, NULL);
+    _snprintf(g_texEnFile, MAX_PATH, "%s\\texdump.enable", path);
+    g_texEnFile[MAX_PATH - 1] = 0;
     _snprintf(mk, MAX_PATH, "%s\\texdump.enable", path);
     mk[MAX_PATH - 1] = 0;
     g_texEnabled = (GetFileAttributesA(mk) != INVALID_FILE_ATTRIBUTES);
@@ -1114,6 +1132,226 @@ static int g_presentLog = 0;
 static DWORD g_firstFrameTick = 0;
 
 static HRESULT STDMETHODCALLTYPE MyCreateDevice(IDirect3D8*, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS*, IDirect3DDevice8**);
+
+/* ================= DirectInput auto-driver =================
+   Keyboard input injected via keybd_event never reaches a DirectInput8 device
+   that was acquired exclusively, which is why the game ignored every synthetic
+   key press. Instead we borrow dinput8's own IDirectInputDevice8 vtable (each
+   class has exactly one) and rewrite the 256-byte keyboard state the game reads
+   every frame. The plan comes from <game>\drive.txt:
+
+       # key=scancode, hold=ms, gap=ms
+       key=1C hold=120 gap=1500      ; Enter
+       gap=180000                    ; wait 3 min (the OP movie)
+       key=1C hold=120 gap=2000
+*/
+typedef HRESULT (WINAPI *DInput8Create_t)(HINSTANCE, DWORD, const void*, void**, void*);
+static HRESULT (STDMETHODCALLTYPE *g_origGetDevState)(void*, DWORD, void*);
+static HRESULT (STDMETHODCALLTYPE *g_origGetDevData)(void*, DWORD, void*, DWORD*, DWORD);
+typedef struct { BYTE key, down; DWORD t; } EvRec;
+static EvRec g_ev[32];
+static int   g_evN = 0;
+
+typedef struct { int key, hold, gap; } DriveStep;
+static DriveStep g_drive[128];
+static int  g_driveN = 0, g_driveIdx = 0, g_driveLoop = 0, g_driveArmed = 0, g_drivePhase = 0;
+static volatile LONG g_driveReady = 1;
+static DWORD g_driveT = 0;
+static int  g_driveLog = 0;
+static BYTE g_pulseVk = 0;
+static int  g_btnPulse = 0;
+
+static void DriveClickCenter(void)
+{
+    RECT rc;
+    POINT pt;
+    if (!g_hwnd) return;
+    if (!GetClientRect(g_hwnd, &rc)) return;
+    pt.x = (rc.right - rc.left) / 2;
+    pt.y = (rc.bottom - rc.top) / 2;
+    ClientToScreen(g_hwnd, &pt);
+    SetCursorPos(pt.x, pt.y);
+}
+
+static void DriveLoad(void)
+{
+    char path[MAX_PATH], line[256];
+    FILE* f;
+    g_driveReady = 0; g_driveN = 0; g_driveIdx = 0; g_driveLoop = 0; g_drivePhase = 0;
+    { FILE* sp_ = fopen("D:\\Sakura3green-test\\Sakura3green\\sp.on", "r"); if (sp_) { fclose(sp_); g_spLeft = 30; } }
+    _snprintf(path, MAX_PATH, "%s\\drive.txt", g_gameDir);
+    path[MAX_PATH - 1] = 0;
+    f = fopen(path, "r");
+    if (!f) return;
+    while (fgets(line, sizeof(line), f) && g_driveN < 128) {
+        char* s = line;
+        int key = -1, hold = 80, gap = 500;
+        if (strstr(line, "loop=1")) { g_driveLoop = 1; continue; }
+        if (line[0] == '#' || line[0] == ';' || line[0] == '\n' || line[0] == '\r') continue;
+        {
+            char* k = strstr(s, "key=");
+            char* h = strstr(s, "hold=");
+            char* gg = strstr(s, "gap=");
+            if (k) key = (int)strtol(k + 4, NULL, 16);
+            if (h) hold = atoi(h + 5);
+            if (gg) gap = atoi(gg + 4);
+        }
+        if (key < 0 && !strstr(line, "gap=")) continue;
+        g_drive[g_driveN].key = key;
+        g_drive[g_driveN].hold = hold;
+        g_drive[g_driveN].gap = gap;
+        g_driveN++;
+    }
+    fclose(f);
+    g_driveArmed = g_driveN > 0;
+    g_driveT = GetTickCount();
+    g_drivePhase = 0;
+    Logf("drive: %d steps loaded (loop=%d)", g_driveN, g_driveLoop);
+    g_driveReady = 1;
+}
+
+static DWORD WINAPI DriveReloadThread(LPVOID p)
+{
+    (void)p;
+    for (;;) {
+        char path[MAX_PATH];
+        FILE* f;
+        Sleep(500);
+        _snprintf(path, MAX_PATH, "%s\\drive.reload", g_gameDir);
+        path[MAX_PATH - 1] = 0;
+        f = fopen(path, "r");
+        if (!f) continue;
+        fclose(f);
+        DeleteFileA(path);
+        DriveLoad();
+        Logf("drive: hot reload done steps=%d", g_driveN);
+    }
+    return 0;
+}
+
+/* called from the GetDeviceState detour for every keyboard poll */
+static void DriveTick(BYTE* kb)
+{
+    DWORD now;
+    if (!g_driveArmed || !kb || !g_driveReady) return;
+    now = GetTickCount();
+    if (g_driveIdx >= g_driveN) {
+        if (!g_driveLoop) { g_driveArmed = 0; return; }
+        g_driveIdx = 0; g_driveT = now; g_drivePhase = 0;
+    }
+    {
+        DriveStep* s = &g_drive[g_driveIdx];
+        if (g_drivePhase == 0) {                       /* waiting out the gap */
+            if ((DWORD)(now - g_driveT) >= (DWORD)s->gap) {
+                g_driveT = now; g_drivePhase = 1;
+                if (s->key >= 0 && s->key < 256) {
+                    kb[s->key] = (BYTE)(0x80 | (kb[s->key] & 0x7f));
+                }
+                if (g_driveLog < 60) { g_driveLog++; Logf("drive: step %d key=%02x hold=%d", g_driveIdx, s->key, s->hold); }
+                    if (s->key >= 0 && s->key < 256) { if (g_evN < 32) { g_ev[g_evN].key = (BYTE)s->key; g_ev[g_evN].down = 0x80; g_ev[g_evN].t = now; g_evN++; } g_kbPulse = 1; g_pulseKey = (BYTE)s->key; }
+                /* postmsg disabled: DInput path is authoritative */
+            }
+        } else {                                       /* holding */
+                if (s->key == 0x100) { g_btnPulse = 1; g_kbPulse = 0; } else if (s->key == 0x200) { DriveClickCenter(); g_btnPulse = 1; g_kbPulse = 0; } else if (s->key >= 0 && s->key < 256) { kb[s->key] = (BYTE)(0x80 | (kb[s->key] & 0x7f)); g_pulseVk = (BYTE)MapVirtualKeyA((UINT)s->key, MAPVK_VSC_TO_VK); }
+            if ((DWORD)(now - g_driveT) >= (DWORD)s->hold) {
+                if (s->key == 0x100 || s->key == 0x200) { g_btnPulse = 0; } else if (s->key >= 0 && s->key < 256) { if (g_evN < 32) { g_ev[g_evN].key = (BYTE)s->key; g_ev[g_evN].down = 0x00; g_ev[g_evN].t = now; g_evN++; } g_kbPulse = 0; }
+                /* postmsg disabled: DInput path is authoritative */
+                g_driveIdx++; g_drivePhase = 0; g_driveT = now;
+                if (g_driveIdx >= g_driveN && g_driveLoop) { g_driveIdx = 0; g_driveT = now; }
+            }
+        }
+    }
+}
+
+static BOOL WINAPI MyGetKbState(PBYTE kbs)
+{
+    BOOL r = g_origGetKbState(kbs);
+    if (r && kbs && g_kbPulse && g_pulseVk) kbs[g_pulseVk] |= 0x80;
+    return r;
+}
+
+static SHORT WINAPI MyGetAsyncKeyState(int vk)
+{
+    if (g_kbPulse && g_pulseVk && vk == (int)g_pulseVk) return (SHORT)0x8001;
+    return g_origGetAsyncKeyState(vk);
+}
+
+static HRESULT STDMETHODCALLTYPE MyGetDevState(void* self, DWORD cb, void* data)
+{
+    HRESULT hr = g_origGetDevState(self, cb, data);
+    if (SUCCEEDED(hr) && data) {
+        if (cb == 256) DriveTick((BYTE*)data);
+        else if (cb == 20 || cb == 24) {          /* DIMOUSESTATE / DIMOUSESTATE2 */
+            DriveTick(NULL);
+            if (g_kbPulse || g_btnPulse) ((BYTE*)data)[12] |= 0x80;
+        }
+    }
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE MyGetDevData(void* self, DWORD cb, void* data, DWORD* n, DWORD flags)
+{
+    HRESULT hr = g_origGetDevData(self, cb, data, n, flags);
+    if (SUCCEEDED(hr)) {
+        DriveTick(NULL);
+        if (data && n && *n == 0 && g_evN > 0 && cb >= sizeof(DIDEVICEOBJECTDATA) && !(flags & DIGDD_PEEK)) {
+            DIDEVICEOBJECTDATA* e = (DIDEVICEOBJECTDATA*)data;
+            int cap = (int)(cb / sizeof(DIDEVICEOBJECTDATA)), i;
+            if (cap > g_evN) cap = g_evN;
+            for (i = 0; i < cap; i++) {
+                e[i].dwOfs = g_ev[i].key;
+                e[i].dwData = g_ev[i].down;
+                e[i].dwTimeStamp = g_ev[i].t;
+                e[i].dwSequence = (DWORD)(i + 1);
+            }
+            *n = (DWORD)cap;
+            memmove(g_ev, g_ev + cap, (size_t)(g_evN - cap) * sizeof(EvRec));
+            g_evN -= cap;
+        }
+    }
+    return hr;
+}
+
+static void DriveInstall(void)
+{
+    /* GUIDs spelled out locally so the build needs no uuid lib. */
+    static const GUID k_iid_di8  = {0xBF798030,0x483A,0x4DA2,{0xAA,0x99,0x5D,0x64,0xED,0x36,0x97,0x00}};
+    static const GUID k_guid_kbd = {0x6F1D2B61,0xD5A0,0x11CF,{0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00}};
+    HMODULE h;
+    DInput8Create_t cr;
+    HRESULT hr;
+    void* di = NULL;
+    IDirectInput8A* d = NULL;
+    DriveLoad();
+    CreateThread(NULL, 0, DriveReloadThread, NULL, 0, NULL);
+    if (!g_driveArmed) return;
+    h = LoadLibraryA("dinput8.dll");
+    if (!h) { Logf("drive: no dinput8"); return; }
+    cr = (DInput8Create_t)GetProcAddress(h, "DirectInput8Create");
+    if (!cr) { Logf("drive: no DirectInput8Create"); return; }
+    hr = cr(GetModuleHandleA(NULL), DIRECTINPUT_VERSION, (const void*)&k_iid_di8, &di, NULL);
+    if (SUCCEEDED(hr) && di) {
+        void* dev = NULL;
+        d = (IDirectInput8A*)di;
+        hr = d->lpVtbl->CreateDevice(d, &k_guid_kbd, (IDirectInputDevice8A**)&dev, NULL);
+        if (SUCCEEDED(hr) && dev) {
+            void** vt = *(void***)dev;
+            if (MH_CreateHook(vt[9], (void*)MyGetDevState, (void**)&g_origGetDevState) == MH_OK) {
+                MH_EnableHook(vt[9]);
+                Logf("drive: kbd GetDeviceState hooked vt=%08lx", (unsigned long)vt[9]);
+            } else Logf("drive: hook failed");
+            MH_CreateHook((void*)GetProcAddress(GetModuleHandleA("user32.dll"), "GetKeyboardState"), (void*)MyGetKbState, (void**)&g_origGetKbState);
+            MH_EnableHook((void*)GetProcAddress(GetModuleHandleA("user32.dll"), "GetKeyboardState"));
+            MH_CreateHook((void*)GetProcAddress(GetModuleHandleA("user32.dll"), "GetAsyncKeyState"), (void*)MyGetAsyncKeyState, (void**)&g_origGetAsyncKeyState);
+            MH_EnableHook((void*)GetProcAddress(GetModuleHandleA("user32.dll"), "GetAsyncKeyState"));
+            Logf("drive: user32 key state hooks installed");
+            if (MH_CreateHook(vt[10], (void*)MyGetDevData, (void**)&g_origGetDevData) == MH_OK) {
+                MH_EnableHook(vt[10]);
+                Logf("drive: kbd GetDeviceData hooked vt=%08lx", (unsigned long)vt[10]);
+            }
+        } else Logf("drive: CreateDevice hr=%08lx", (unsigned long)hr);
+    } else Logf("drive: DICreate hr=%08lx", (unsigned long)hr);
+}
 static HRESULT STDMETHODCALLTYPE MyPresent(IDirect3DDevice8*, const RECT*, const RECT*, HWND);
 static HRESULT STDMETHODCALLTYPE MyReset(IDirect3DDevice8*, D3DPRESENT_PARAMETERS*);
 
@@ -1282,21 +1520,21 @@ static void HookDeviceObject(IDirect3DDevice8* dev)
         MH_EnableHook(g_origVtDev[VT_DEV_PRESENT]);
     if (MH_CreateHook(g_origVtDev[VT_DEV_RESET], (void*)MyReset, (void**)&g_origReset) == MH_OK)
         MH_EnableHook(g_origVtDev[VT_DEV_RESET]);
-    if (g_texEnabled && g_origVtDev[VT_DEV_SETTEXTURE]) {
+    if ((g_texEnabled || g_hdOn) && g_origVtDev[VT_DEV_SETTEXTURE]) {
         if (MH_CreateHook(g_origVtDev[VT_DEV_SETTEXTURE], (void*)MySetTexture,
                           (void**)&g_origSetTexture) == MH_OK)
             MH_EnableHook(g_origVtDev[VT_DEV_SETTEXTURE]);
         else
             Logf("SetTexture hook failed");
     }
-    if (g_texEnabled && g_origVtDev[VT_DEV_CREATETEXTURE]) {
+    if ((g_texEnabled || g_hdOn) && g_origVtDev[VT_DEV_CREATETEXTURE]) {
         if (MH_CreateHook(g_origVtDev[VT_DEV_CREATETEXTURE], (void*)MyCreateTexture,
                           (void**)&g_origCreateTexture) == MH_OK)
             MH_EnableHook(g_origVtDev[VT_DEV_CREATETEXTURE]);
         else
             Logf("CreateTexture hook failed");
     }
-    if (g_texEnabled) {
+    if (g_texEnabled || g_hdOn || g_ss > 1) {
         void* e = g_origVtDev[VT_DEV_ENDSCENE];
         void* du = g_origVtDev[VT_DEV_DRAWPRIMUP];
         void* dp = g_origVtDev[VT_DEV_DRAWPRIM];
@@ -1323,6 +1561,8 @@ static void HookDeviceObject(IDirect3DDevice8* dev)
         if (du && MH_CreateHook(du, (void*)MyDrawIndexedUp, (void**)&g_origDrawIndexedUp) == MH_OK) MH_EnableHook(du);
         Logf("indexed draw hooks: setidx=%d dp=%d up=%d", si != NULL, di != NULL, du != NULL);
     }
+    { static int driveOnce = 0; if (!driveOnce) { driveOnce = 1; DriveInstall(); } }
+    /* sampler attaches itself from MyPresent (real thread handle via DuplicateHandle) */
     Logf("device Present/Reset hooked at %08lx", (unsigned long)dev);
     Logf("vtbl probe: [15]=%08lx [61]=%08lx [62]=%08lx [63]=%08lx [64]=%08lx [74]=%08lx",
          (unsigned long)g_origVtDev[15], (unsigned long)g_origVtDev[61],
@@ -1334,11 +1574,29 @@ static HRESULT STDMETHODCALLTYPE MyPresent(IDirect3DDevice8* self,
                                            const RECT* src, const RECT* dst,
                                            HWND override_)
 {
+    if (!g_mainThread) {
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                        &g_mainThread, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                        FALSE, 0);
+        if (g_mainThread) Logf("sp: attached to present thread ok=1");
+    }
     if (!g_firstFrameTick) g_firstFrameTick = GetTickCount();
     if (g_presentLog < 3) { g_presentLog++; Logf("Present #%d self=%08lx", g_presentLog, (unsigned long)self); }
     if (g_texEnabled && ((++g_frame % 10) == 0)) { RecCheckArm(); CheckSnap(self); }
     if (g_frame % 10 == 0) { CheckGrab(self); HdCheckReload(); }
+    if ((g_frame % 30) == 0) g_texEnabled = (g_texEnFile[0] && GetFileAttributesA(g_texEnFile) != INVALID_FILE_ATTRIBUTES);
     if ((g_frame % 120) == 0) Logf("stats: emit ok=%d fail=%d idxEnv=%d", g_eOk, g_eFail, g_idxDraws);
+    {
+        static int an = 0;
+        an++;
+        if (an == 30) {
+            SetForegroundWindow(g_hwnd);
+            SetActiveWindow(g_hwnd);
+            SetFocus(g_hwnd);
+            Logf("act: focus forced");
+        }
+        if ((an % 200) == 0) Logf("act: fg=%d act=%d focus=%d", GetForegroundWindow() == g_hwnd, GetActiveWindow() == g_hwnd, GetFocus() == g_hwnd);
+    }
     ApplyLayout(0);
     return g_origPresent(self, src, dst, override_);
 }
@@ -2085,11 +2343,94 @@ static DWORD WINAPI InitThread(LPVOID p)
     return 0;
 }
 
+/* ---- stack sampler: reveals where the game thread spins when it stops drawing ---- */
+
+typedef struct { DWORD base, size; char name[32]; } ModRec;
+static ModRec g_mods[160];
+static int    g_modN = 0;
+
+static void BuildMods(void)
+{
+    HANDLE s; MODULEENTRY32 me;
+    g_modN = 0;
+    s = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (s == INVALID_HANDLE_VALUE) return;
+    me.dwSize = sizeof(me);
+    if (Module32First(s, &me)) {
+        do {
+            if (g_modN >= 160) break;
+            g_mods[g_modN].base = (DWORD)(ULONG_PTR)me.modBaseAddr;
+            g_mods[g_modN].size = (DWORD)me.modBaseSize;
+            strncpy(g_mods[g_modN].name, me.szModule, 31);
+            g_mods[g_modN].name[31] = 0;
+            g_modN++;
+        } while (Module32Next(s, &me));
+    }
+    CloseHandle(s);
+}
+
+/* maps an address to "module+off" using the cached list (no snapshots taken while a
+   thread is suspended, which would deadlock on the loader lock) */
+static void SpName(DWORD a, char* out, size_t n)
+{
+    int i;
+    out[0] = 0;
+    for (i = 0; i < g_modN; i++) {
+        if (a >= g_mods[i].base && a < g_mods[i].base + g_mods[i].size) {
+            _snprintf(out, n, "%s+%lx", g_mods[i].name, (unsigned long)(a - g_mods[i].base));
+            out[n - 1] = 0;
+            return;
+        }
+    }
+}
+
+static DWORD WINAPI SpThread(LPVOID p)
+{
+    (void)p;
+    for (;;) {
+        HANDLE snap; THREADENTRY32 te;
+        char line[1600];
+        Sleep(1000);
+        if (g_spLeft <= 0) continue;
+        BuildMods();
+        snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap == INVALID_HANDLE_VALUE) continue;
+        g_spLeft--;
+        te.dwSize = sizeof(te);
+        _snprintf(line, sizeof(line), "sp: frame=%d mods=%d", (int)g_frame, g_modN);
+        line[sizeof(line) - 1] = 0;
+        if (Thread32First(snap, &te)) {
+            do {
+                HANDLE th; CONTEXT c; char nm[96], tmp[140];
+                if (te.th32OwnerProcessID != GetCurrentProcessId()) continue;
+                if (te.th32ThreadID == GetCurrentThreadId()) continue;
+                th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+                if (!th) continue;
+                if (SuspendThread(th) == (DWORD)-1) { CloseHandle(th); continue; }
+                memset(&c, 0, sizeof(c)); c.ContextFlags = CONTEXT_CONTROL;
+                if (GetThreadContext(th, &c)) {
+                    SpName(c.Eip, nm, sizeof(nm));
+                    if (nm[0] && !strstr(nm, "win32u") && !strstr(nm, "KERNELBASE")) {
+                        _snprintf(tmp, sizeof(tmp), " | %lu:%s", (unsigned long)te.th32ThreadID, nm);
+                        if (strlen(line) + strlen(tmp) < sizeof(line) - 2) strcat(line, tmp);
+                    }
+                }
+                ResumeThread(th);
+                CloseHandle(th);
+            } while (Thread32Next(snap, &te));
+        }
+        CloseHandle(snap);
+        Logf("%s", line);
+    }
+    return 0;
+}
+
 BOOL WINAPI DllMain(HINSTANCE hi, DWORD reason, LPVOID reserved)
 {
     (void)reserved; (void)hi;
     if (reason == DLL_PROCESS_ATTACH) {
         CreateThread(NULL, 0, InitThread, NULL, 0, NULL);
+        CreateThread(NULL, 0, SpThread, NULL, 0, NULL);
     }
     return TRUE;
 }
