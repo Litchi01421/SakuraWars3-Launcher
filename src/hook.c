@@ -1148,6 +1148,10 @@ static HRESULT STDMETHODCALLTYPE MyCreateDevice(IDirect3D8*, UINT, D3DDEVTYPE, H
 typedef HRESULT (WINAPI *DInput8Create_t)(HINSTANCE, DWORD, const void*, void**, void*);
 static HRESULT (STDMETHODCALLTYPE *g_origGetDevState)(void*, DWORD, void*);
 static HRESULT (STDMETHODCALLTYPE *g_origGetDevData)(void*, DWORD, void*, DWORD*, DWORD);
+static HRESULT (STDMETHODCALLTYPE *g_origGetDevStateW)(void*, DWORD, void*);
+static HRESULT (STDMETHODCALLTYPE *g_origGetDevDataW)(void*, DWORD, void*, DWORD*, DWORD);
+static int g_pollKb = 0, g_pollMouse = 0, g_pollData = 0;
+static int g_pollKbState = 0, g_pollAsync = 0;
 typedef struct { BYTE key, down; DWORD t; } EvRec;
 static EvRec g_ev[32];
 static int   g_evN = 0;
@@ -1263,52 +1267,103 @@ static void DriveTick(BYTE* kb)
     }
 }
 
-static BOOL WINAPI MyGetKbState(PBYTE kbs)
+/* The attract/title screens never poll DirectInput, so a plan driven only from
+   the GetDeviceState detour never advances there. Run the same state machine on
+   its own 16 ms clock so every input path (DInput, GetKeyboardState,
+   GetAsyncKeyState) sees the pulse at the same time. */
+static DWORD WINAPI DriveThread(LPVOID p)
 {
+    BYTE dummy[256];
+    (void)p;
+    for (;;) {
+        Sleep(16);
+        if (!g_driveArmed || !g_driveReady) continue;
+        memset(dummy, 0, sizeof(dummy));
+        DriveTick(dummy);
+    }
+    return 0;
+}
+
+static BOOL WINAPI MyGetKbState(PBYTE kbs){
     BOOL r = g_origGetKbState(kbs);
+    g_pollKbState++;
+    if (g_pollKbState <= 5 || (g_pollKbState % 2000) == 0)
+        Logf("poll: GetKeyboardState #%d pulse=%d vk=%02x", g_pollKbState, g_kbPulse ? 1 : 0, g_pulseVk);
     if (r && kbs && g_kbPulse && g_pulseVk) kbs[g_pulseVk] |= 0x80;
     return r;
 }
 
 static SHORT WINAPI MyGetAsyncKeyState(int vk)
 {
+    g_pollAsync++;
+    if (g_pollAsync <= 12 || (g_pollAsync % 2000) == 0)
+        Logf("poll: GetAsyncKeyState #%d vk=%02x", g_pollAsync, vk & 0xff);
     if (g_kbPulse && g_pulseVk && vk == (int)g_pulseVk) return (SHORT)0x8001;
     return g_origGetAsyncKeyState(vk);
+}
+
+/* shared post-processing for both the A and the W device vtable detours */
+static void PostPollAll(DWORD cb, void* data)
+{
+    if (cb == 256) {
+        g_pollKb++;
+        if (g_pollKb == 1 || (g_pollKb % 600) == 0) Logf("poll: kbd #%d", g_pollKb);
+        if (data) DriveTick((BYTE*)data);
+    } else if (cb == 20 || cb == 24) {             /* DIMOUSESTATE / DIMOUSESTATE2 */
+        g_pollMouse++;
+        if (g_pollMouse == 1 || (g_pollMouse % 600) == 0) Logf("poll: mouse #%d", g_pollMouse);
+        DriveTick(NULL);
+        if (data && (g_kbPulse || g_btnPulse)) ((BYTE*)data)[12] |= 0x80;
+    }
+}
+
+static void PostDataAll(DWORD cb, void* data, DWORD* n, DWORD flags)
+{
+    g_pollData++;
+    if (g_pollData == 1 || (g_pollData % 300) == 0)
+        Logf("poll: devdata #%d n=%d flags=%08lx", g_pollData, n ? (int)*n : -1, (unsigned long)flags);
+    DriveTick(NULL);
+    if (data && n && *n == 0 && g_evN > 0 && cb >= sizeof(DIDEVICEOBJECTDATA) && !(flags & DIGDD_PEEK)) {
+        DIDEVICEOBJECTDATA* e = (DIDEVICEOBJECTDATA*)data;
+        int cap = (int)(cb / sizeof(DIDEVICEOBJECTDATA)), i;
+        if (cap > g_evN) cap = g_evN;
+        for (i = 0; i < cap; i++) {
+            e[i].dwOfs = g_ev[i].key;
+            e[i].dwData = g_ev[i].down;
+            e[i].dwTimeStamp = g_ev[i].t;
+            e[i].dwSequence = (DWORD)(i + 1);
+        }
+        *n = (DWORD)cap;
+        memmove(g_ev, g_ev + cap, (size_t)(g_evN - cap) * sizeof(EvRec));
+        g_evN -= cap;
+    }
 }
 
 static HRESULT STDMETHODCALLTYPE MyGetDevState(void* self, DWORD cb, void* data)
 {
     HRESULT hr = g_origGetDevState(self, cb, data);
-    if (SUCCEEDED(hr) && data) {
-        if (cb == 256) DriveTick((BYTE*)data);
-        else if (cb == 20 || cb == 24) {          /* DIMOUSESTATE / DIMOUSESTATE2 */
-            DriveTick(NULL);
-            if (g_kbPulse || g_btnPulse) ((BYTE*)data)[12] |= 0x80;
-        }
-    }
+    if (SUCCEEDED(hr)) PostPollAll(cb, data);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE MyGetDevStateW(void* self, DWORD cb, void* data)
+{
+    HRESULT hr = g_origGetDevStateW(self, cb, data);
+    if (SUCCEEDED(hr)) PostPollAll(cb, data);
     return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE MyGetDevData(void* self, DWORD cb, void* data, DWORD* n, DWORD flags)
 {
     HRESULT hr = g_origGetDevData(self, cb, data, n, flags);
-    if (SUCCEEDED(hr)) {
-        DriveTick(NULL);
-        if (data && n && *n == 0 && g_evN > 0 && cb >= sizeof(DIDEVICEOBJECTDATA) && !(flags & DIGDD_PEEK)) {
-            DIDEVICEOBJECTDATA* e = (DIDEVICEOBJECTDATA*)data;
-            int cap = (int)(cb / sizeof(DIDEVICEOBJECTDATA)), i;
-            if (cap > g_evN) cap = g_evN;
-            for (i = 0; i < cap; i++) {
-                e[i].dwOfs = g_ev[i].key;
-                e[i].dwData = g_ev[i].down;
-                e[i].dwTimeStamp = g_ev[i].t;
-                e[i].dwSequence = (DWORD)(i + 1);
-            }
-            *n = (DWORD)cap;
-            memmove(g_ev, g_ev + cap, (size_t)(g_evN - cap) * sizeof(EvRec));
-            g_evN -= cap;
-        }
-    }
+    if (SUCCEEDED(hr)) PostDataAll(cb, data, n, flags);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE MyGetDevDataW(void* self, DWORD cb, void* data, DWORD* n, DWORD flags)
+{
+    HRESULT hr = g_origGetDevDataW(self, cb, data, n, flags);
+    if (SUCCEEDED(hr)) PostDataAll(cb, data, n, flags);
     return hr;
 }
 
@@ -1322,9 +1377,14 @@ static void DriveInstall(void)
     HRESULT hr;
     void* di = NULL;
     IDirectInput8A* d = NULL;
+    static int once = 0;
+    if (once) return;
+    once = 1;
     DriveLoad();
     CreateThread(NULL, 0, DriveReloadThread, NULL, 0, NULL);
-    if (!g_driveArmed) return;
+    CreateThread(NULL, 0, DriveThread, NULL, 0, NULL);
+    /* The input hooks are installed unconditionally: a plan can arrive later by
+       hot reload, and a plan that cannot be delivered is useless. */
     h = LoadLibraryA("dinput8.dll");
     if (!h) { Logf("drive: no dinput8"); return; }
     cr = (DInput8Create_t)GetProcAddress(h, "DirectInput8Create");
@@ -1351,6 +1411,32 @@ static void DriveInstall(void)
             }
         } else Logf("drive: CreateDevice hr=%08lx", (unsigned long)hr);
     } else Logf("drive: DICreate hr=%08lx", (unsigned long)hr);
+
+    /* The 2001 Japanese build links the Unicode DirectInput interfaces, which
+       have their own vtable; hook A and W so whichever one the game polls is
+       covered. */
+    {
+        static const GUID k_iid_di8w = {0xBF798031,0x483A,0x4DA2,{0xAA,0x99,0x5D,0x64,0xED,0x36,0x97,0x00}};
+        void* diw = NULL;
+        hr = cr(GetModuleHandleA(NULL), DIRECTINPUT_VERSION, (const void*)&k_iid_di8w, &diw, NULL);
+        if (SUCCEEDED(hr) && diw) {
+            IDirectInput8W* dw = (IDirectInput8W*)diw;
+            IDirectInputDevice8W* devw = NULL;
+            hr = dw->lpVtbl->CreateDevice(dw, &k_guid_kbd, &devw, NULL);
+            if (SUCCEEDED(hr) && devw) {
+                void** vtw = *(void***)devw;
+                Logf("drive: W vtable=%08lx (A vtable=%08lx)", (unsigned long)vtw, (unsigned long)(di ? *(void***)di : 0));
+                if (MH_CreateHook(vtw[9], (void*)MyGetDevStateW, (void**)&g_origGetDevStateW) == MH_OK) {
+                    if (MH_EnableHook(vtw[9]) == MH_OK) Logf("drive: W GetDeviceState hooked");
+                    else Logf("drive: W GetDeviceState enable failed");
+                } else Logf("drive: W GetDeviceState create failed");
+                if (MH_CreateHook(vtw[10], (void*)MyGetDevDataW, (void**)&g_origGetDevDataW) == MH_OK) {
+                    MH_EnableHook(vtw[10]);
+                    Logf("drive: W GetDeviceData hooked");
+                }
+            } else Logf("drive: W CreateDevice hr=%08lx", (unsigned long)hr);
+        } else Logf("drive: W DICreate hr=%08lx", (unsigned long)hr);
+    }
 }
 static HRESULT STDMETHODCALLTYPE MyPresent(IDirect3DDevice8*, const RECT*, const RECT*, HWND);
 static HRESULT STDMETHODCALLTYPE MyReset(IDirect3DDevice8*, D3DPRESENT_PARAMETERS*);
