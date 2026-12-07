@@ -727,3 +727,71 @@ Sakura3.ini : windowed=1 monitor=1 scale=0 ss=4
 1. **影片全量 4K**（确定有产出）：先 OP1/OP2/OP3，再 H 事件过场 55 段；后台跑，`PROJECT_STATE.md` 按小时更新进度。
 2. **存档冷启动**（唯一可能绕开"进不去"的路）：`SAVEDATA\SAKURA3A.A01..A07` 是 3,584B 的原始存档；把某一槽复制成"最近的槽 + 改时间戳"，启动后如果游戏自动读档就会直接落到 SLG/ADV 场景 —— 而那个状态是会读 DInput 的，届时 ticker 注入立刻可用。
 3. **A 路线（引擎重建）**：`compose.c` 已能从 draws 重建整帧，配合 4× 贴片可直接出"离线 4K 场景重制图"，不依赖游戏在跑。
+
+---
+
+## 10. 21:00–21:50 收尾：输入通路的**真正**根因 + OP1 4K 出片
+
+### 10.1 对第 9 节的重要更正（这才是根因）
+
+9.3 只写到"计划由 `GetDeviceState` 探针推进"这一层，不够。真正让**全部注入手段同时失效**的是 `DriveInstall()` 开头这一行：
+
+```c
+DriveLoad();
+CreateThread(... DriveReloadThread ...);
+if (!g_driveArmed) return;        /* ← 没有 drive.txt 就直接返回 */
+```
+
+`drv.ps1 -Boot` 每次启动都会把 `drive.txt` 删掉，所以每次 boot 时 `g_driveArmed==0` → **整个函数在这里 return，user32 的 `GetKeyboardState`/`GetAsyncKeyState` 钩子、DInput 的 A/W vtable 钩子一个都没装**。之后无论用热重载塞多好的计划，都只是往一个没人读的缓冲区里写字节。
+
+改成「钩子无条件安装 + `static int once` 单次守卫 + 计划随时热重载」后，日志立刻出现：
+
+```
+drive: kbd GetDeviceState hooked vt=6bd0de80
+drive: user32 key state hooks installed
+poll: kbd #1 ... poll: kbd #1800
+drive: step 0 key=1c hold=1500
+```
+
+实测行为：标题「请按任意键」→ Enter → 画面立即切换（1.88 MB 标题帧 → 346 KB 的影片/菜单态）；Esc → 回到暗色 logo 重启。**输入通路确认打通。**
+
+### 10.2 顺带修正的三处
+
+1. `drive.txt` 是**一行一步**：`key=1C hold=1500 gap=100`。`hold=`/`gap=` 单独成行会被解析成 `key=-1` 的空步（日志 `drive: step 0 key=ffffffff`）。
+2. 新增 `DriveThread`：16 ms 独立时钟驱动同一状态机 —— 标题/影片阶段游戏不调用 `GetDeviceState` 时，脉冲也能被 `GetKeyboardState`/`GetAsyncKeyState` 看到。
+3. A/W 两套 `IDirectInput8` vtable 都挂（`IDirectInput8W = {0xBF798031,...}`）；日志里 A 的 `GetDeviceState` 挂上了，W 的 `MH_CreateHook` 报 create failed（不影响，游戏用的是 A）。
+
+### 10.3 新暴露的问题：1024×768 视口
+
+进入标题之后的画面，内容只占 **1024×768**（右侧 256 px、下方 192 px 全黑），并且 `emit ok` 每帧 +1 → 一个 quad 在反复重画。原因：影片/菜单态游戏把视口切成 1024×768，而超采样是按 640×480 基准写的（顶点统一乘 `ss=4`）。
+
+**修法（下一步，已确定）**：把缩放因子从固定 `g_ss` 改成随视口走 ——
+
+```
+sx = 2560.0 / vp.Width      // 1024 → 2.5，640 → 4
+sy = 1920.0 / vp.Height
+```
+
+落点只有三处：`Emit2D`（hook.c:603-604）、`CopyScaledVerts`（639-640）、`MySetViewport`（1077-1086，把 1024×768 也纳入缩放并记住当前基准）。改完要回归验证 640×480 路径不退化（标题 frame-diff 必须仍是 0）。
+
+### 10.4 OP1 4K 出片（第一段整片成品）
+
+| 项 | 值 |
+|---|---|
+| 文件 | `deliverable\film4k_out\OP1_4k.mp4` |
+| 规格 | 2560×1920 / 30 fps / 1:45.10 / H.264 High 14.5 Mbps / AAC 44.1k stereo 192k |
+| 体积 | 184.8 MB |
+| 耗时 | 4,436 s（waifu2x 4× 69 min + x264 7 min） |
+| 吞吐 | 0.95 帧/秒（MX450，640×480→2560×1920） |
+| 接续 | OP2 于 21:45:18 自动开始，OP3 紧随 |
+
+静态大幅面：`deliverable\OP1_4K_still.png`（2560×1920，第 1500 帧面部特写）；实机标题：`deliverable\title_4x_window.png`（1280×987 窗口抓帧）。
+
+### 10.5 交付物清单（本轮新增）
+
+- `deliverable\film4k_out\OP1_4k.mp4`（184.8 MB）
+- `deliverable\OP1_4K_still.png`（1.94 MB）
+- `deliverable\title_4x_window.png`（2.36 MB）
+- `deliverable\4K-成果预览.html` 扩到 8 节 / 2.87 MB（新增第六、七、八节）
+- `tools\sendkey.ps1`、`tools\film4k_batch.ps1`
+- 仓库 v1.3 已推：`src/hook.c`、`dist/S3Hook.dll`(83,456B)、`tools/{sendkey,clk,film4k,film4k_batch}.ps1`、`docs/PROJECT_STATE.md`
